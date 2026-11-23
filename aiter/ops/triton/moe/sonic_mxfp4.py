@@ -40,10 +40,12 @@ from aiter.ops.triton.quant.grouped_mxfp4_dual import (
     quantize_grouped_mxfp4_dual,
     quantize_grouped_mxfp4_dual_mapped,
 )
+from aiter.ops.triton.quant.quant import dynamic_mxfp4_quant
 from aiter.ops.triton.utils.mxfp4_wgrad import tensor_version
 
 __all__ = [
     "BF16_WGRAD_MAIN_GRAD_API_VERSION",
+    "DGRAD_SR_API_VERSION",
     "MAPPED_DUAL_QUANT_API_VERSION",
     "MXFP4_WGRAD_API_VERSION",
     "MXFP4_WGRAD_BACKENDS",
@@ -57,6 +59,7 @@ __all__ = [
     "pack_pre_routed_weights",
 ]
 BF16_WGRAD_MAIN_GRAD_API_VERSION = 1
+DGRAD_SR_API_VERSION = 1
 MAPPED_DUAL_QUANT_API_VERSION = 1
 MXFP4_WGRAD_API_VERSION = 1
 
@@ -183,6 +186,23 @@ def _main_grad_accumulate(weights, main_grads):
     return flags[0]
 
 
+def _dgrad_sr_quant(x, reserve):
+    """Stochastically round a dgrad operand with counters from ``reserve``.
+
+    ``reserve(counters)`` returns ``(philox_seed, philox_offset)`` for a range of
+    ``counters`` Philox counters that no other launch reuses. Empty inputs return
+    None so the GEMM keeps its own empty-shape handling.
+    """
+    rows, cols = x.shape
+    if rows == 0:
+        return None
+    seed, offset = reserve(rows * cols // 8)
+    payload, scales = dynamic_mxfp4_quant(
+        x, use_sr=True, philox_seed=seed, philox_offset=offset
+    )
+    return payload, scales.contiguous()
+
+
 def _resolve_dual_quant_mode(wgrad_mode):
     """Select fused row/column quant for native MXFP4 Wgrad by default."""
     mode = os.environ.get("SONIC_MOE_MXFP4_DUAL_QUANT")
@@ -214,6 +234,7 @@ class _PreRoutedMXFP4(torch.autograd.Function):
         wgrad_mode,
         main_grads,
         wgrad_backend,
+        dgrad_sr,
     ):
         fwd_format, bwd_format = RECIPES[recipe]
         _e, h, j = w1.shape
@@ -234,6 +255,11 @@ class _PreRoutedMXFP4(torch.autograd.Function):
                 counts, x.device, ((i, h), (h, j)), _FAMILY[bwd_format], offsets
             )
         dual_quant_mode = _resolve_dual_quant_mode(wgrad_mode)
+        if dgrad_sr is not None and dual_quant_mode != "0":
+            # The fused dual kernels round dH to nearest; they have no SR input.
+            raise NotImplementedError(
+                "dgrad stochastic rounding requires SONIC_MOE_MXFP4_DUAL_QUANT=0"
+            )
         if wgrad_mode == "mxfp4":
             cfg, _ = check_mxfp4_wgrad_support(
                 x.device, j, h, backend=wgrad_backend, transpose_output=True
@@ -288,6 +314,7 @@ class _PreRoutedMXFP4(torch.autograd.Function):
         ctx.wgrad_backend = wgrad_backend
         ctx.wgrad_meta = wgrad_meta
         ctx.dual_quant_mode = dual_quant_mode
+        ctx.dgrad_sr = dgrad_sr
         ctx.wgrad_xp, ctx.wgrad_ap = x_col, a_col
         ctx.wgrad_x_ready, ctx.wgrad_a_ready = x_ready, a_ready
         ctx.save_for_backward(x, scores, w1, w2, h1, a, y)
@@ -303,6 +330,7 @@ class _PreRoutedMXFP4(torch.autograd.Function):
         dout = dout.contiguous()
         ds = row_dot_fp32(dout, y)
         _w1_t, _w2_t, w1_p, w2_p = ctx.packed
+        sr = ctx.dgrad_sr is not None and bwd_format == "mxfp4"
         unweighted_da = grouped_mxfp4_weight_gemm(
             dout,
             w2_p[0],
@@ -310,6 +338,7 @@ class _PreRoutedMXFP4(torch.autograd.Function):
             counts,
             activation_format=bwd_format,
             metadata=meta,
+            quantized_activation=_dgrad_sr_quant(dout, ctx.dgrad_sr) if sr else None,
         )
         da = _routed_weight(unweighted_da, scores)
         dh = activation_bwd(h1, da, w2.shape[1], "swiglu", concat_layout=True)
@@ -321,7 +350,8 @@ class _PreRoutedMXFP4(torch.autograd.Function):
                 dh, ctx.wgrad_meta
             )
         else:
-            dh_quant, dh_col, dh_ready = None, None, None
+            dh_quant = _dgrad_sr_quant(dh, ctx.dgrad_sr) if sr else None
+            dh_col, dh_ready = None, None
         dx = grouped_mxfp4_weight_gemm(
             dh,
             w1_p[0],
@@ -423,7 +453,7 @@ class _PreRoutedMXFP4(torch.autograd.Function):
                     if hasattr(weight, "grad_added_to_main_grad"):
                         weight.grad_added_to_main_grad = True
                 dw1 = dw2 = None
-        return dx, ds, dw1, dw2, None, None, None, None, None, None, None
+        return dx, ds, dw1, dw2, None, None, None, None, None, None, None, None
 
 
 class _PreRoutedMappedMXFP4(torch.autograd.Function):
@@ -588,6 +618,7 @@ def _pre_routed_mxfp4(
     wgrad_mode="bf16",
     main_grads=None,
     wgrad_backend="triton",
+    dgrad_sr=None,
 ):
     """Return BF16 expert-major [R,H]; weights are BF16 w1[E,H,2I], w2[E,I,H].
 
@@ -596,9 +627,16 @@ def _pre_routed_mxfp4(
     later microbatches; other callers retain the additive contract. The caller
     must still zero buffers at each optimizer step and invalidate weight packs
     after update/load. With no buffers, autograd returns parameter-dtype gradients.
+
+    ``dgrad_sr`` is an optional ``reserve(counters) -> (philox_seed, philox_offset)``
+    callable. When set, the MXFP4 dgrad operands (dY of FC2, dH of FC1) are
+    stochastically rounded; forward operands, packed weights and Wgrad keep
+    round-to-nearest-even. ``reserve`` runs in backward, once per operand.
     """
     if recipe not in RECIPES:
         raise ValueError("invalid recipe")
+    if dgrad_sr is not None and (recipe != "a4w4" or not callable(dgrad_sr)):
+        raise ValueError("dgrad_sr must be a callable and requires recipe=a4w4")
     if wgrad_backend not in MXFP4_WGRAD_BACKENDS:
         raise ValueError("wgrad_backend must be triton or gluon")
     if wgrad_mode not in ("bf16", "mxfp4") or (
@@ -671,6 +709,7 @@ def _pre_routed_mxfp4(
         wgrad_mode,
         main_grads,
         wgrad_backend,
+        dgrad_sr,
     )
 
 
@@ -690,8 +729,13 @@ def moe_pre_routed_a4w4(
     wgrad_mode="bf16",
     main_grads=None,
     wgrad_backend="triton",
+    dgrad_sr=None,
 ):
-    """A4W4 F/D; optional native Wgrad adds into two FP32 weight-shaped buffers."""
+    """A4W4 F/D; optional native Wgrad adds into two FP32 weight-shaped buffers.
+
+    ``dgrad_sr`` opts the dgrad operands into stochastic rounding; see
+    :func:`_pre_routed_mxfp4`.
+    """
     return _pre_routed_mxfp4(
         x,
         scores,
@@ -703,6 +747,7 @@ def moe_pre_routed_a4w4(
         wgrad_mode=wgrad_mode,
         main_grads=main_grads,
         wgrad_backend=wgrad_backend,
+        dgrad_sr=dgrad_sr,
     )
 
 
