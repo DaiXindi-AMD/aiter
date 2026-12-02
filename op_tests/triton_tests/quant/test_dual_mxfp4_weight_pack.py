@@ -5,12 +5,8 @@
 import pytest
 import torch
 
-from aiter.ops.triton.gemm.grouped.sonic_mxfp4 import (
-    pack_grouped_mxfp4_weights,
-    pack_pre_routed_weights_dual,
-)
-from aiter.ops.triton.moe.sonic_mxfp4 import pack_pre_routed_weights
 from aiter.ops.triton.quant.dual_mxfp4_weight_pack import quantize_mxfp4_weight_dual
+from aiter.ops.triton.quant.quant import dynamic_mxfp4_quant
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 pytestmark = [
@@ -28,6 +24,22 @@ def _assert_packs_equal(actual, expected):
         assert torch.equal(a_scales, e_scales)
 
 
+def _single_orientation(weight):
+    rows = weight.reshape(-1, weight.shape[-1])
+    payload, scales = dynamic_mxfp4_quant(rows)
+    return (
+        payload.reshape(*weight.shape[:-1], weight.shape[-1] // 2),
+        scales.reshape(*weight.shape[:-1], weight.shape[-1] // 32),
+    )
+
+
+def _reference(weight):
+    return (
+        _single_orientation(weight),
+        _single_orientation(weight.transpose(1, 2).contiguous()),
+    )
+
+
 @pytest.mark.parametrize(
     "e,h,i",
     [(32, 2048, 768), (2, 128, 64)],
@@ -36,9 +48,8 @@ def test_pre_routed_dual_pack_matches_four_pack_loop(e, h, i):
     torch.manual_seed(20261122)
     w1 = torch.randn((e, h, 2 * i), dtype=torch.bfloat16, device="cuda") * 0.02
     w2 = torch.randn((e, i, h), dtype=torch.bfloat16, device="cuda") * 0.02
-    _assert_packs_equal(
-        pack_pre_routed_weights_dual(w1, w2), pack_pre_routed_weights(w1, w2)
-    )
+    _assert_packs_equal(quantize_mxfp4_weight_dual(w1), _reference(w1))
+    _assert_packs_equal(quantize_mxfp4_weight_dual(w2), _reference(w2))
 
 
 def test_dual_pack_edge_values_match_single_orientation_quant():
@@ -62,8 +73,8 @@ def test_dual_pack_edge_values_match_single_orientation_quant():
     _assert_packs_equal(
         (row, col),
         (
-            pack_grouped_mxfp4_weights(weight),
-            pack_grouped_mxfp4_weights(weight.transpose(1, 2)),
+            _single_orientation(weight),
+            _single_orientation(weight.transpose(1, 2).contiguous()),
         ),
     )
 

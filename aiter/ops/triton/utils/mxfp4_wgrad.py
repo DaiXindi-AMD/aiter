@@ -177,7 +177,7 @@ def build_mxfp4_wgrad_metadata(counts, device, pad_multiple):
 def validate_mxfp4_wgrad_metadata(metadata, counts, device, block_k):
     """Reject stale routing, structural corruption and tracked in-place mutation."""
     if not isinstance(metadata, MXFP4WgradMetadata):
-        raise TypeError("metadata must come from prepare_mxfp4_wgrad_metadata")
+        raise TypeError("metadata must be MXFP4WgradMetadata")
     counts = normalize_counts(counts)
     if metadata.counts != counts:
         raise ValueError("metadata routing does not match inputs")

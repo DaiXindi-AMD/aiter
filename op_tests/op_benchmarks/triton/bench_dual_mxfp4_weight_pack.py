@@ -8,8 +8,8 @@ import statistics
 
 import torch
 
-from aiter.ops.triton.gemm.grouped.sonic_mxfp4 import pack_pre_routed_weights_dual
-from aiter.ops.triton.moe.sonic_mxfp4 import pack_pre_routed_weights
+from aiter.ops.triton.quant.dual_mxfp4_weight_pack import quantize_mxfp4_weight_dual
+from aiter.ops.triton.quant.quant import dynamic_mxfp4_quant
 
 
 def _time(operation, iterations):
@@ -21,6 +21,28 @@ def _time(operation, iterations):
     end.record()
     end.synchronize()
     return start.elapsed_time(end) / iterations, result
+
+
+def _single_orientation(weight):
+    rows = weight.reshape(-1, weight.shape[-1])
+    payload, scales = dynamic_mxfp4_quant(rows)
+    return (
+        payload.reshape(*weight.shape[:-1], weight.shape[-1] // 2),
+        scales.reshape(*weight.shape[:-1], weight.shape[-1] // 32),
+    )
+
+
+def _four_call(w1, w2):
+    return (
+        _single_orientation(w1),
+        _single_orientation(w1.transpose(1, 2).contiguous()),
+        _single_orientation(w2),
+        _single_orientation(w2.transpose(1, 2).contiguous()),
+    )
+
+
+def _dual(w1, w2):
+    return (*quantize_mxfp4_weight_dual(w1), *quantize_mxfp4_weight_dual(w2))
 
 
 def main():
@@ -36,8 +58,8 @@ def main():
     w1 = torch.randn((e, h, 2 * i), dtype=torch.bfloat16, device="cuda") * 0.02
     w2 = torch.randn((e, i, h), dtype=torch.bfloat16, device="cuda") * 0.02
     providers = {
-        "four_call": lambda: pack_pre_routed_weights(w1, w2),
-        "dual": lambda: pack_pre_routed_weights_dual(w1, w2),
+        "four_call": lambda: _four_call(w1, w2),
+        "dual": lambda: _dual(w1, w2),
     }
     for operation in providers.values():
         operation()
