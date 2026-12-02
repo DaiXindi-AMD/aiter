@@ -8,9 +8,15 @@ import torch
 from aiter.ops.triton.gemm.grouped.mxfp4_wgrad import prepare_mxfp4_wgrad_metadata
 from aiter.ops.triton.quant.grouped_mxfp4_colwise import quantize_grouped_mxfp4_colwise
 from aiter.ops.triton.quant.quant import dynamic_mxfp4_quant
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from op_tests.triton_tests.utils.mxfp4_wgrad_reference import decode_columnwise
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+    pytest.mark.skipif(
+        torch.cuda.is_available() and get_arch() != "gfx950", reason="gfx950 only"
+    ),
+]
 
 
 @pytest.mark.parametrize("counts", [(0, 1, 31, 33, 129), (128, 256), (0, 0)])

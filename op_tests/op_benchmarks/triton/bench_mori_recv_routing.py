@@ -29,7 +29,9 @@ def measure(fn, calls=50, repeats=9):
     torch.cuda.synchronize()
     host, gpu = [], []
     for _ in range(repeats):
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
+            enable_timing=True
+        )
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         start.record()
@@ -40,7 +42,10 @@ def measure(fn, calls=50, repeats=9):
         torch.cuda.synchronize()
         host.append(1e6 * (t1 - t0) / calls)
         gpu.append(1e3 * start.elapsed_time(end) / calls)
-    return {"host_us": round(statistics.median(host), 2), "gpu_us": round(statistics.median(gpu), 2)}
+    return {
+        "host_us": round(statistics.median(host), 2),
+        "gpu_us": round(statistics.median(gpu), 2),
+    }
 
 
 def main():
@@ -52,7 +57,9 @@ def main():
     parser.add_argument("--valid", type=int, default=12000)
     args = parser.parse_args()
     torch.manual_seed(0)
-    indices = torch.randint(0, 4 * args.num_local, (args.rows, args.topk), dtype=torch.int32, device="cuda")
+    indices = torch.randint(
+        0, 4 * args.num_local, (args.rows, args.topk), dtype=torch.int32, device="cuda"
+    )
     num_valid = torch.tensor([args.valid], dtype=torch.int32, device="cuda")
     start = args.rank * args.num_local
     exact = all(
@@ -62,13 +69,24 @@ def main():
             mori_recv_local_routing(indices, num_valid, start, args.num_local),
         )
     )
-    print(json.dumps({
-        "shape": [args.rows, args.topk],
-        "num_local": args.num_local,
-        "exact": exact,
-        "eager": measure(lambda: eager(indices, num_valid, start, args.num_local)),
-        "fused": measure(lambda: mori_recv_local_routing(indices, num_valid, start, args.num_local)),
-    }, indent=1))
+    print(
+        json.dumps(
+            {
+                "shape": [args.rows, args.topk],
+                "num_local": args.num_local,
+                "exact": exact,
+                "eager": measure(
+                    lambda: eager(indices, num_valid, start, args.num_local)
+                ),
+                "fused": measure(
+                    lambda: mori_recv_local_routing(
+                        indices, num_valid, start, args.num_local
+                    )
+                ),
+            },
+            indent=1,
+        )
+    )
 
 
 if __name__ == "__main__":

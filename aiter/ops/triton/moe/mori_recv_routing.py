@@ -11,6 +11,8 @@ from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config
 
 __all__ = ["mori_recv_local_routing"]
 
+_MAX_LOCAL_EXPERTS = 64
+
 
 def _load_config():
     directory = resolve_config_dir("moe", "MORI-RECV-ROUTING", backend="triton")
@@ -39,11 +41,20 @@ def mori_recv_local_routing(indices, num_valid, local_start, num_local_experts):
         or num_valid.numel() < 1
         or not num_valid.is_contiguous()
     ):
-        raise ValueError("num_valid must be a contiguous integer tensor on indices.device")
+        raise ValueError(
+            "num_valid must be a contiguous integer tensor on indices.device"
+        )
     if type(local_start) is not int or local_start < 0:
         raise ValueError("local_start must be a nonnegative int")
-    if type(num_local_experts) is not int or num_local_experts <= 0:
-        raise ValueError("num_local_experts must be a positive int")
+    if (
+        type(num_local_experts) is not int
+        or num_local_experts <= 0
+        or num_local_experts > _MAX_LOCAL_EXPERTS
+    ):
+        raise ValueError(f"num_local_experts must be in [1, {_MAX_LOCAL_EXPERTS}]")
+    valid_rows = int(num_valid.reshape(-1)[0].item())
+    if valid_rows < 0 or valid_rows > indices.shape[0]:
+        raise ValueError("num_valid[0] must be between zero and the row count")
     local = torch.empty(indices.shape, dtype=torch.int64, device=indices.device)
     counts = torch.zeros(num_local_experts, dtype=torch.int64, device=indices.device)
     total = indices.numel()

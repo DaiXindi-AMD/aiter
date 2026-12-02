@@ -11,10 +11,6 @@ import os
 
 import torch
 
-from aiter.ops.triton._triton_kernels.moe.sonicmoe.row_scale import (
-    row_dot_fp32,
-    row_scale_fp32,
-)
 from aiter.ops.triton.gemm.grouped.bf16_wgrad import grouped_bf16_wgrad
 from aiter.ops.triton.gemm.grouped.mxfp4_wgrad import (
     MXFP4_WGRAD_BACKENDS,
@@ -29,6 +25,10 @@ from aiter.ops.triton.gemm.grouped.sonic_mxfp4 import (
     prepare_expert_offsets,
     prepare_grouped_gemm_metadata,
     prepare_grouped_gemm_metadata_host,
+)
+from aiter.ops.triton.moe.sonic_row_ops import (
+    row_dot_fp32,
+    row_scale_fp32,
 )
 from aiter.ops.triton.moe.sonicmoe import activation_bwd, activation_fwd, grouped_gemm
 from aiter.ops.triton.quant.grouped_mxfp4_colwise import (
@@ -181,7 +181,7 @@ def _main_grad_accumulate(weights, main_grads):
         return True
     if any(type(flag) is not bool for flag in flags):
         raise ValueError("grad_added_to_main_grad must be bool")
-    if flags[0] != flags[1]:
+    if len(set(flags)) != 1:
         raise ValueError("main_grad weights disagree on first-write state")
     return flags[0]
 
@@ -362,9 +362,17 @@ class _PreRoutedMXFP4(torch.autograd.Function):
             quantized_activation=dh_quant,
         )
         dy = _routed_weight(dout, scores)
+        need_w1, need_w2 = ctx.needs_input_grad[2:4]
         if ctx.wgrad_mode == "mxfp4":
             targets = ctx.main_grads or (None, None)
-            accumulate_main_grads = _main_grad_accumulate((w1, w2), ctx.main_grads)
+            accumulates = tuple(
+                (
+                    _main_grad_accumulate((weight,), (target,))
+                    if target is not None and needed
+                    else False
+                )
+                for weight, target, needed in zip((w1, w2), targets, (need_w1, need_w2))
+            )
             if ctx.dual_quant_mode == "concurrent":
                 dy_col, dy_ready = quantize_grouped_mxfp4_colwise_async(
                     dy, ctx.wgrad_meta
@@ -388,68 +396,78 @@ class _PreRoutedMXFP4(torch.autograd.Function):
                 dw1_quant = dw2_quant = None
                 dy_ready = None
             # No fallback after a write: a failed native call must fail this backward.
-            dw1 = grouped_mxfp4_wgrad(
-                x,
-                dh,
-                counts,
-                out=targets[0],
-                accumulate=accumulate_main_grads,
-                metadata=ctx.wgrad_meta,
-                quantized_operands=dw1_quant,
-                transpose_output=True,
-                backend=ctx.wgrad_backend,
+            dw1 = (
+                grouped_mxfp4_wgrad(
+                    x,
+                    dh,
+                    counts,
+                    out=targets[0],
+                    accumulate=accumulates[0],
+                    metadata=ctx.wgrad_meta,
+                    quantized_operands=dw1_quant,
+                    transpose_output=True,
+                    backend=ctx.wgrad_backend,
+                )
+                if need_w1
+                else None
             )
             if ctx.dual_quant_mode == "concurrent":
                 for pack in dw1_quant:
                     pack.record_stream(current)
-            dw2 = grouped_mxfp4_wgrad(
-                a,
-                dy,
-                counts,
-                out=targets[1],
-                accumulate=accumulate_main_grads,
-                metadata=ctx.wgrad_meta,
-                quantized_operands=dw2_quant,
-                transpose_output=True,
-                backend=ctx.wgrad_backend,
+            dw2 = (
+                grouped_mxfp4_wgrad(
+                    a,
+                    dy,
+                    counts,
+                    out=targets[1],
+                    accumulate=accumulates[1],
+                    metadata=ctx.wgrad_meta,
+                    quantized_operands=dw2_quant,
+                    transpose_output=True,
+                    backend=ctx.wgrad_backend,
+                )
+                if need_w2
+                else None
             )
             if ctx.dual_quant_mode == "concurrent":
                 for pack in dw2_quant:
                     pack.record_stream(current)
             if ctx.main_grads is not None:
-                for weight in (w1, w2):
-                    if hasattr(weight, "grad_added_to_main_grad"):
+                for weight, needed in zip((w1, w2), (need_w1, need_w2)):
+                    if needed and hasattr(weight, "grad_added_to_main_grad"):
                         weight.grad_added_to_main_grad = True
                 dw1, dw2 = None, None
             else:
-                dw1, dw2 = dw1.to(w1.dtype), dw2.to(w2.dtype)
+                dw1 = dw1.to(w1.dtype) if dw1 is not None else None
+                dw2 = dw2.to(w2.dtype) if dw2 is not None else None
         else:
             if ctx.main_grads is None:
                 # Preserve the control; zeros give empty experts defined gradients.
-                dw1, dw2 = torch.zeros_like(w1), torch.zeros_like(w2)
-                grouped_gemm(x, dh, ctx.offsets, out=dw1, A_is_transposed=True)
-                grouped_gemm(a, dy, ctx.offsets, out=dw2, A_is_transposed=True)
+                dw1 = torch.zeros_like(w1) if need_w1 else None
+                dw2 = torch.zeros_like(w2) if need_w2 else None
+                if need_w1:
+                    grouped_gemm(x, dh, ctx.offsets, out=dw1, A_is_transposed=True)
+                if need_w2:
+                    grouped_gemm(a, dy, ctx.offsets, out=dw2, A_is_transposed=True)
             else:
-                accumulate = _main_grad_accumulate((w1, w2), ctx.main_grads)
-                grouped_bf16_wgrad(
-                    x,
-                    dh,
-                    counts,
-                    out=ctx.main_grads[0],
-                    accumulate=accumulate,
-                    offsets=ctx.offsets,
-                    transpose_output=True,
-                )
-                grouped_bf16_wgrad(
-                    a,
-                    dy,
-                    counts,
-                    out=ctx.main_grads[1],
-                    accumulate=accumulate,
-                    offsets=ctx.offsets,
-                    transpose_output=True,
-                )
-                for weight in (w1, w2):
+                for needed, weight, grad, lhs, rhs in zip(
+                    (need_w1, need_w2),
+                    (w1, w2),
+                    ctx.main_grads,
+                    (x, a),
+                    (dh, dy),
+                ):
+                    if not needed:
+                        continue
+                    grouped_bf16_wgrad(
+                        lhs,
+                        rhs,
+                        counts,
+                        out=grad,
+                        accumulate=_main_grad_accumulate((weight,), (grad,)),
+                        offsets=ctx.offsets,
+                        transpose_output=True,
+                    )
                     if hasattr(weight, "grad_added_to_main_grad"):
                         weight.grad_added_to_main_grad = True
                 dw1 = dw2 = None
@@ -572,37 +590,54 @@ class _PreRoutedMappedMXFP4(torch.autograd.Function):
         dx.index_add_(0, gather_map.to(torch.int64), dx_expert)
         dy = _routed_weight(dout, scores)
         dy_col = quantize_grouped_mxfp4_colwise(dy, ctx.wgrad_meta)
+        need_w1, need_w2 = ctx.needs_input_grad[2:4]
         targets = ctx.main_grads or (None, None)
-        accumulate_main_grads = _main_grad_accumulate((w1, w2), ctx.main_grads)
-        dw1 = grouped_mxfp4_wgrad(
-            source,
-            dh,
-            counts,
-            out=targets[0],
-            accumulate=accumulate_main_grads,
-            metadata=ctx.wgrad_meta,
-            quantized_operands=(ctx.wgrad_xp, dh_col),
-            transpose_output=True,
-            backend=ctx.wgrad_backend,
+        dw1 = (
+            grouped_mxfp4_wgrad(
+                source,
+                dh,
+                counts,
+                out=targets[0],
+                accumulate=(
+                    _main_grad_accumulate((w1,), (targets[0],))
+                    if targets[0] is not None
+                    else False
+                ),
+                metadata=ctx.wgrad_meta,
+                quantized_operands=(ctx.wgrad_xp, dh_col),
+                transpose_output=True,
+                backend=ctx.wgrad_backend,
+            )
+            if need_w1
+            else None
         )
-        dw2 = grouped_mxfp4_wgrad(
-            a,
-            dy,
-            counts,
-            out=targets[1],
-            accumulate=accumulate_main_grads,
-            metadata=ctx.wgrad_meta,
-            quantized_operands=(ctx.wgrad_ap, dy_col),
-            transpose_output=True,
-            backend=ctx.wgrad_backend,
+        dw2 = (
+            grouped_mxfp4_wgrad(
+                a,
+                dy,
+                counts,
+                out=targets[1],
+                accumulate=(
+                    _main_grad_accumulate((w2,), (targets[1],))
+                    if targets[1] is not None
+                    else False
+                ),
+                metadata=ctx.wgrad_meta,
+                quantized_operands=(ctx.wgrad_ap, dy_col),
+                transpose_output=True,
+                backend=ctx.wgrad_backend,
+            )
+            if need_w2
+            else None
         )
         if ctx.main_grads is not None:
-            for weight in (w1, w2):
-                if hasattr(weight, "grad_added_to_main_grad"):
+            for weight, needed in zip((w1, w2), (need_w1, need_w2)):
+                if needed and hasattr(weight, "grad_added_to_main_grad"):
                     weight.grad_added_to_main_grad = True
             dw1, dw2 = None, None
         else:
-            dw1, dw2 = dw1.to(w1.dtype), dw2.to(w2.dtype)
+            dw1 = dw1.to(w1.dtype) if dw1 is not None else None
+            dw2 = dw2.to(w2.dtype) if dw2 is not None else None
         return dx, ds, dw1, dw2, None, None, None, None, None
 
 

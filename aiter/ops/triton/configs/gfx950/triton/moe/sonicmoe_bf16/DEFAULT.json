@@ -1,5 +1,5 @@
 {
-  "_comment": "Autotune configs for SonicMoE grouped GEMM kernels on MI308X (gfx942), BF16.",
+  "_comment": "Autotune configs for SonicMoE grouped GEMM kernels on MI350X (gfx950), BF16.",
   "_grouped_gemm_kernel": {
     "_bounds": {
       "small": [

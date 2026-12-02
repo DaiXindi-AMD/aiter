@@ -62,12 +62,17 @@ def grouped_bf16_wgrad(
         return out
     if offsets is None:
         offsets = prepare_expert_offsets(counts, x.device)
-    if (
-        offsets.shape != (len(counts) + 1,)
-        or offsets.dtype != torch.int32
-        or offsets.device != x.device
-    ):
-        raise ValueError("offsets must be CUDA int32 [E+1] from the routing")
+    else:
+        if (
+            offsets.shape != (len(counts) + 1,)
+            or offsets.dtype != torch.int32
+            or offsets.device != x.device
+            or not offsets.is_contiguous()
+        ):
+            raise ValueError("offsets must be contiguous CUDA int32 [E+1]")
+        expected_offsets = prepare_expert_offsets(counts, x.device)
+        if not torch.equal(offsets, expected_offsets):
+            raise ValueError("offsets must be the exclusive prefix sum of counts")
     lhs, rhs = (x, dy) if transpose_output else (dy, x)
     return grouped_gemm(
         lhs, rhs, offsets, out=out, A_is_transposed=True, accumulate=accumulate

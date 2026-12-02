@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from aiter.ops.triton.gemm.grouped.bf16_wgrad import grouped_bf16_wgrad
+from aiter.ops.triton.gemm.grouped.sonic_mxfp4 import prepare_expert_offsets
 from op_tests.triton_tests.utils.mxfp4_wgrad_reference import bf16_wgrad_reference
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -30,3 +31,20 @@ def test_bf16_wgrad_two_mb_poison_and_zero(transpose):
         x[:0], dy[:0], (0, 0), out=out, accumulate=True, transpose_output=transpose
     )
     assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize("kind", ["noncontiguous", "stale"])
+def test_bf16_wgrad_rejects_invalid_offsets(kind):
+    counts = (3, 5)
+    x = torch.randn((8, 16), dtype=torch.bfloat16, device="cuda")
+    dy = torch.randn((8, 32), dtype=torch.bfloat16, device="cuda")
+    offsets = prepare_expert_offsets(counts, x.device)
+    if kind == "noncontiguous":
+        storage = torch.empty(2 * offsets.numel(), dtype=torch.int32, device=x.device)
+        storage[::2].copy_(offsets)
+        offsets = storage[::2]
+    else:
+        offsets = offsets.clone()
+        offsets[1] += 1
+    with pytest.raises(ValueError, match="offsets"):
+        grouped_bf16_wgrad(x, dy, counts, offsets=offsets)

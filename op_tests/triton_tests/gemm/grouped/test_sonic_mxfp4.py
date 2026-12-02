@@ -5,16 +5,16 @@
 import pytest
 import torch
 
-from aiter.ops.triton._triton_kernels.moe.sonicmoe.row_scale import (
-    row_dot_fp32,
-    row_scale_fp32,
-)
 from aiter.ops.triton.gemm.grouped.sonic_mxfp4 import (
     block_shape,
     family_for,
     grouped_mxfp4_weight_gemm,
     pack_grouped_mxfp4_weights,
     prepare_grouped_gemm_metadata,
+)
+from aiter.ops.triton.moe.sonic_row_ops import (
+    row_dot_fp32,
+    row_scale_fp32,
 )
 from aiter.ops.triton.quant.quant import dynamic_mxfp4_quant, dynamic_mxfp8_quant
 
@@ -154,7 +154,17 @@ def test_fused_row_scale_is_bit_identical(rows, n):
     assert torch.equal(out, expected)
 
 
-@pytest.mark.parametrize("rows,n", [(28884, 2048), (1, 768), (33, 96), (5, 4100), (0, 128)])
+def test_fused_row_scale_rejects_out_on_another_device():
+    x = torch.randn((2, 32), device="cuda", dtype=torch.bfloat16)
+    score = torch.ones((2,), device="cuda", dtype=torch.float32)
+    out = torch.empty_like(x, device="cpu")
+    with pytest.raises(ValueError, match="device"):
+        row_scale_fp32(x, score, out)
+
+
+@pytest.mark.parametrize(
+    "rows,n", [(28884, 2048), (1, 768), (33, 96), (5, 4100), (0, 128)]
+)
 def test_row_dot_matches_fp32_eager_sum(rows, n):
     torch.manual_seed(rows + n)
     a = torch.randn((rows, n), device="cuda", dtype=torch.bfloat16)
@@ -163,7 +173,11 @@ def test_row_dot_matches_fp32_eager_sum(rows, n):
     fused = row_dot_fp32(a, b)
     assert fused.dtype == torch.float32 and fused.shape == (rows,)
     # Same FP32 products; only the summation order differs from torch's reduction.
-    atol = 4e-6 * (a.float().abs() * b.float().abs()).sum(dim=-1).max().item() if rows else 0
+    atol = (
+        4e-6 * (a.float().abs() * b.float().abs()).sum(dim=-1).max().item()
+        if rows
+        else 0
+    )
     torch.testing.assert_close(fused, expected, rtol=0, atol=atol)
 
 

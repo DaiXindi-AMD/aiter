@@ -119,3 +119,36 @@ def test_main_grads_reject_actual_byte_range_overlap():
     )
     with pytest.raises(ValueError, match="overlap each other"):
         _validate_main_grads(main_grads, weights)
+
+
+@pytest.mark.parametrize("frozen", [0, 1])
+def test_bf16_main_grad_does_not_write_frozen_weight(frozen):
+    torch.manual_seed(9)
+    x = torch.randn((33, 64), dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    scores = torch.ones((33,), dtype=torch.float32, device="cuda")
+    weights = [
+        torch.randn((2, 64, 64), dtype=torch.bfloat16, device="cuda"),
+        torch.randn((2, 32, 64), dtype=torch.bfloat16, device="cuda"),
+    ]
+    for index, weight in enumerate(weights):
+        weight.requires_grad_(index != frozen)
+        weight.grad_added_to_main_grad = False
+    main_grads = tuple(
+        torch.full_like(weight, 7.0, dtype=torch.float32) for weight in weights
+    )
+
+    output = moe_pre_routed_a4w4(
+        x,
+        scores,
+        (1, 32),
+        *weights,
+        wgrad_mode="bf16",
+        main_grads=main_grads,
+    )
+    output.float().sum().backward()
+
+    assert torch.all(main_grads[frozen] == 7.0)
+    assert weights[frozen].grad_added_to_main_grad is False
+    active = 1 - frozen
+    assert not torch.all(main_grads[active] == 7.0)
+    assert weights[active].grad_added_to_main_grad is True

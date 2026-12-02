@@ -10,7 +10,15 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _dual_weight_pack_repr = make_kernel_repr(
     "_dual_mxfp4_weight_pack_kernel",
-    ["M", "N", "BLOCK_SIZE_M", "BLOCK_SIZE_N", "USE_ASM"],
+    [
+        "M",
+        "N",
+        "BLOCK_SIZE_M",
+        "BLOCK_SIZE_N",
+        "USE_ASM",
+        "num_warps",
+        "num_stages",
+    ],
 )
 
 

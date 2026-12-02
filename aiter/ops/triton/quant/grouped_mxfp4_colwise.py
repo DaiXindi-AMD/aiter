@@ -10,6 +10,7 @@ import triton
 from aiter.ops.triton._triton_kernels.quant.grouped_mxfp4_colwise import (
     _grouped_mxfp4_colwise_kernel,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 from aiter.ops.triton.utils.mxfp4_wgrad import (
     MXFP4ColwisePack,
@@ -37,6 +38,8 @@ def quantize_grouped_mxfp4_colwise(x, metadata):
         or not x.is_contiguous()
     ):
         raise ValueError("x must be contiguous CUDA BF16 [R,F]")
+    if get_arch() != "gfx950":
+        raise RuntimeError("grouped MXFP4 colwise quant supports gfx950 only")
     if (
         not isinstance(metadata, MXFP4WgradMetadata)
         or metadata.total_rows != x.shape[0]

@@ -4,7 +4,6 @@
 
 import pytest
 import torch
-from test_sonic_mxfp4 import decode
 
 from aiter.ops.triton.gemm.grouped.sonic_mxfp4 import pack_grouped_mxfp4_weights
 from aiter.ops.triton.moe.sonic_mxfp4 import (
@@ -12,6 +11,7 @@ from aiter.ops.triton.moe.sonic_mxfp4 import (
     moe_pre_routed_a4w4,
 )
 from aiter.ops.triton.quant.quant import dynamic_mxfp4_quant
+from op_tests.triton_tests.gemm.grouped.test_sonic_mxfp4 import decode
 
 COUNTS = (37, 0, 64, 27)
 H, I = 128, 64
@@ -46,7 +46,9 @@ def _run(problem, dgrad_sr=None, **kwargs):
     leaves = [t.detach().clone().requires_grad_() for t in (x, scores, w1, w2)]
     if dgrad_sr is not None:
         kwargs["dgrad_sr"] = dgrad_sr
-    out = moe_pre_routed_a4w4(leaves[0], leaves[1], COUNTS, leaves[2], leaves[3], **kwargs)
+    out = moe_pre_routed_a4w4(
+        leaves[0], leaves[1], COUNTS, leaves[2], leaves[3], **kwargs
+    )
     (out * dout).sum().backward()
     return out.detach(), [t.grad for t in leaves]
 

@@ -16,7 +16,6 @@ import json
 import time
 
 import torch
-from aiter.ops.triton.sonicmoe import SonicMoEActivationType, moe_pre_routed_inputs
 
 from aiter.ops.triton.gemm.grouped.sonic_mxfp4 import (
     _resolve_cfg,
@@ -32,6 +31,10 @@ from aiter.ops.triton.moe.sonic_mxfp4 import (
     moe_pre_routed_a8w4f,
     moe_pre_routed_w4a16,
     pack_pre_routed_weights,
+)
+from aiter.ops.triton.moe.sonicmoe import (
+    SonicMoEActivationType,
+    moe_pre_routed_inputs,
 )
 
 E = 32

@@ -95,6 +95,8 @@ def _validate_dual_inputs(x, metadata, source_map=None):
         or x.shape[1] % 32
     ):
         raise ValueError("x must be contiguous CUDA BF16 [R,F] with F divisible by 32")
+    if get_arch() != "gfx950":
+        raise RuntimeError("grouped dual-layout MXFP4 quant supports gfx950 only")
     if source_map is not None and (
         not isinstance(source_map, torch.Tensor)
         or source_map.ndim != 1
@@ -112,6 +114,10 @@ def _validate_dual_inputs(x, metadata, source_map=None):
         return
     if source_map.numel() and not x.shape[0]:
         raise ValueError("a nonempty source_map requires source rows")
+    if source_map.numel():
+        low, high = torch.aminmax(source_map)
+        if low.item() < 0 or high.item() >= x.shape[0]:
+            raise ValueError("source_map values must index source rows")
     if torch._C._overlaps(x, source_map):
         raise ValueError("source and source_map must not overlap")
     if tensor_version(x) is None or tensor_version(source_map) is None:

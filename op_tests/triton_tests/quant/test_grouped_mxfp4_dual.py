@@ -24,7 +24,12 @@ from aiter.ops.triton.quant.grouped_mxfp4_dual import (
 from aiter.ops.triton.quant.quant import dynamic_mxfp4_quant
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+    pytest.mark.skipif(
+        torch.cuda.is_available() and get_arch() != "gfx950", reason="gfx950 only"
+    ),
+]
 
 
 @pytest.mark.parametrize("counts", [(0, 1, 31, 33, 129), (128, 256), (0, 0)])
@@ -216,6 +221,17 @@ def test_grouped_mxfp4_dual_mapped_rejects_unsupported_padding(monkeypatch):
         (1,), source.device, pad_multiple=384, backend="triton"
     )
     with pytest.raises(ValueError, match="unsupported padding"):
+        quantize_grouped_mxfp4_dual_mapped(source, source_map, metadata)
+
+
+@pytest.mark.parametrize("bad_index", [-1, 4])
+def test_grouped_mxfp4_dual_mapped_rejects_out_of_range_routes(bad_index):
+    source = torch.randn((4, 128), dtype=torch.bfloat16, device="cuda")
+    source_map = torch.tensor([0, 1, bad_index], dtype=torch.int32, device="cuda")
+    metadata = prepare_mxfp4_wgrad_metadata(
+        (3,), source.device, pad_multiple=256, backend="gluon"
+    )
+    with pytest.raises(ValueError, match="source_map values"):
         quantize_grouped_mxfp4_dual_mapped(source, source_map, metadata)
 
 

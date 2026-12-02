@@ -181,6 +181,8 @@ def validate_mxfp4_wgrad_metadata(metadata, counts, device, block_k):
     counts = normalize_counts(counts)
     if metadata.counts != counts:
         raise ValueError("metadata routing does not match inputs")
+    if type(block_k) is not int or block_k <= 0:
+        raise ValueError("consumer BLOCK_SIZE_K must be a positive int")
     pad = metadata.pad_multiple
     if type(pad) is not int or pad <= 0 or pad % 32 or pad % block_k:
         raise ValueError("metadata padding must divide into consumer BLOCK_SIZE_K")

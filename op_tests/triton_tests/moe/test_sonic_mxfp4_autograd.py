@@ -4,7 +4,6 @@
 
 import pytest
 import torch
-from test_sonic_mxfp4 import decode
 
 from aiter.ops.triton.gemm.grouped import sonic_mxfp4 as sonic_gemm
 from aiter.ops.triton.gemm.grouped.sonic_mxfp4 import (
@@ -24,6 +23,7 @@ from aiter.ops.triton.moe.sonic_mxfp4 import (
     pack_pre_routed_weights,
 )
 from aiter.ops.triton.quant.quant import dynamic_mxfp4_quant, dynamic_mxfp8_quant
+from op_tests.triton_tests.gemm.grouped.test_sonic_mxfp4 import decode
 
 
 def decode_mxfp8(payload, scales):
@@ -123,7 +123,7 @@ def test_host_metadata_matches_device_metadata(counts, block_m, block_n):
 def test_host_integer_helpers_match_triton():
     import triton
 
-    for a in range(0, 3000):
+    for a in range(3000):
         for b in (1, 16, 32, 64, 128, 256):
             assert sonic_gemm._cdiv(a, b) == triton.cdiv(a, b)
     for m in (0, 1, 31, 32, 33, 63, 64, 65, 1348, 2958, 4096, 4097, 2**20 + 1):

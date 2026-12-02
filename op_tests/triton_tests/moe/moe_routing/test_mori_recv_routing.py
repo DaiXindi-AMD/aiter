@@ -20,7 +20,9 @@ def _reference(indices, num_valid, local_start, num_local):
     return local, counts[1:]
 
 
-@pytest.mark.parametrize("rows,topk", [(16384, 8), (1000, 8), (1, 1), (3, 5), (4097, 2)])
+@pytest.mark.parametrize(
+    "rows,topk", [(16384, 8), (1000, 8), (1, 1), (3, 5), (4097, 2)]
+)
 @pytest.mark.parametrize("num_local,rank", [(32, 0), (32, 3), (8, 1), (1, 0), (5, 2)])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_matches_megatron_reference(rows, topk, num_local, rank, dtype):
@@ -51,8 +53,11 @@ def test_empty_rows():
         {"indices": torch.zeros((4, 2, 1), dtype=torch.int32)},
         {"indices": torch.zeros((2, 4), dtype=torch.int32).t()},
         {"num_valid": torch.zeros(0, dtype=torch.int32)},
+        {"num_valid": torch.tensor([-1], dtype=torch.int32)},
+        {"num_valid": torch.tensor([5], dtype=torch.int32)},
         {"local_start": -1},
         {"num_local_experts": 0},
+        {"num_local_experts": 65},
     ],
 )
 def test_rejects_invalid_arguments(kwargs):

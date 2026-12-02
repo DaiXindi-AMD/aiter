@@ -13,7 +13,12 @@ from aiter.ops.triton.moe.sonic_mxfp4 import pack_pre_routed_weights
 from aiter.ops.triton.quant.dual_mxfp4_weight_pack import quantize_mxfp4_weight_dual
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
-pytestmark = pytest.mark.skipif(get_arch() != "gfx950", reason="gfx950 only")
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+    pytest.mark.skipif(
+        torch.cuda.is_available() and get_arch() != "gfx950", reason="gfx950 only"
+    ),
+]
 
 
 def _assert_packs_equal(actual, expected):

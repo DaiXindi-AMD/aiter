@@ -338,8 +338,14 @@ def test_gfx950_exact_wgrad_config_matches_medium_bucket(monkeypatch, k, n, accu
     )
     start = torch.randn((e, k, n), dtype=torch.float32, device="cuda")
     tuned = start.clone()
-    grouped_gemm(lhs, rhs, offsets, out=tuned, A_is_transposed=True, accumulate=accumulate)
-    monkeypatch.setattr(sonicmoe, "get_grouped_gemm_dw_config", lambda *a, **k: dict(medium))
+    grouped_gemm(
+        lhs, rhs, offsets, out=tuned, A_is_transposed=True, accumulate=accumulate
+    )
+    monkeypatch.setattr(
+        sonicmoe, "get_grouped_gemm_dw_config", lambda *a, **k: dict(medium)
+    )
     reference = start.clone()
-    grouped_gemm(lhs, rhs, offsets, out=reference, A_is_transposed=True, accumulate=accumulate)
+    grouped_gemm(
+        lhs, rhs, offsets, out=reference, A_is_transposed=True, accumulate=accumulate
+    )
     torch.testing.assert_close(tuned, reference, rtol=0, atol=0)

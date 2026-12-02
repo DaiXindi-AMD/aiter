@@ -9,7 +9,7 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _mori_recv_repr = make_kernel_repr(
     "_mori_recv_local_routing_kernel",
-    ["TOPK", "NUM_LOCAL", "NUM_BINS", "BLOCK"],
+    ["TOPK", "NUM_LOCAL", "NUM_BINS", "BLOCK", "num_warps"],
 )
 
 
@@ -37,4 +37,6 @@ def _mori_recv_local_routing_kernel(
     tl.store(local_ptr + offs, local, mask=in_range)
     bins = tl.arange(0, NUM_BINS)
     hist = tl.sum((local[:, None] == bins[None, :]).to(tl.int32), axis=0).to(tl.int64)
-    tl.atomic_add(counts_ptr + bins, hist, mask=(bins < NUM_LOCAL) & (hist != 0), sem="relaxed")
+    tl.atomic_add(
+        counts_ptr + bins, hist, mask=(bins < NUM_LOCAL) & (hist != 0), sem="relaxed"
+    )
