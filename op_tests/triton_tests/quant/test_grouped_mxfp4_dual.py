@@ -225,7 +225,8 @@ def test_grouped_mxfp4_dual_mapped_rejects_unsupported_padding(monkeypatch):
 
 
 @pytest.mark.parametrize("bad_index", [-1, 4])
-def test_grouped_mxfp4_dual_mapped_rejects_out_of_range_routes(bad_index):
+def test_grouped_mxfp4_dual_mapped_rejects_out_of_range_routes(bad_index, monkeypatch):
+    monkeypatch.setenv("AITER_GROUPED_MXFP4_MAPPED", "1")
     source = torch.randn((4, 128), dtype=torch.bfloat16, device="cuda")
     source_map = torch.tensor([0, 1, bad_index], dtype=torch.int32, device="cuda")
     metadata = prepare_mxfp4_wgrad_metadata(
