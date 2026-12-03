@@ -1522,7 +1522,14 @@ def moe_pre_routed_inputs(
         router_scores = router_scores.float()
     if expert_frequency.dim() != 1:
         raise ValueError("expert_frequency must be one-dimensional")
-    if expert_frequency.sum().item() != T:
+    # .item() synchronizes, which is illegal inside a CUDA graph capture and
+    # would stall the dispatch path on every call. The sum is a host-side
+    # sanity check, so it is skipped while capturing; a caller that captures
+    # has already run the op uncaptured during warmup.
+    if (
+        not torch.cuda.is_current_stream_capturing()
+        and expert_frequency.sum().item() != T
+    ):
         raise ValueError("expert_frequency must sum to the number of input tokens")
 
     expert_frequency = expert_frequency.to(device=x.device, dtype=torch.int32)
