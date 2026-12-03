@@ -15,8 +15,8 @@ import types
 
 import torch
 
-from aiter.ops.triton._triton_kernels.moe.sonicmoe.grouped_gemm_triton import (
-    _grouped_gemm_kernel,
+from aiter.ops.triton._triton_kernels.moe.sonicmoe.grouped_gemm_mxfp4 import (
+    _grouped_gemm_mxfp4_kernel,
 )
 from aiter.ops.triton.quant.dual_mxfp4_weight_pack import quantize_mxfp4_weight_dual
 from aiter.ops.triton.quant.quant import dynamic_mxfp4_quant, dynamic_mxfp8_quant
@@ -389,7 +389,7 @@ def grouped_mxfp4_weight_gemm(
     expert_block_base = _expert_block_base(metadata, n)
     block_map_iters = max(1, (e - 1).bit_length())
     grid = sum(_cdiv(c, bm) for c in counts) * _cdiv(n, bn)
-    _grouped_gemm_kernel[(grid,)](
+    _grouped_gemm_mxfp4_kernel[(grid,)](
         kernel_x,
         payload,
         out,

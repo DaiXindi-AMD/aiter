@@ -7,8 +7,8 @@ import json
 import torch
 import triton
 
-from aiter.ops.triton._triton_kernels.moe.sonicmoe.grouped_gemm_triton import (
-    _grouped_gemm_kernel,
+from aiter.ops.triton._triton_kernels.moe.sonicmoe.grouped_gemm_mxfp4 import (
+    _grouped_gemm_mxfp4_kernel,
 )
 from aiter.ops.triton.gemm.grouped.sonic_mxfp4 import (
     grouped_mxfp4_weight_gemm,
@@ -62,7 +62,7 @@ def launch(x, payload, scales, counts, quantize, *, use_map):
             "expert_block_base_ptr": base,
             "BLOCK_MAP_ITERS": max(1, (E - 1).bit_length()),
         }
-    _grouped_gemm_kernel[(grid,)](
+    _grouped_gemm_mxfp4_kernel[(grid,)](
         kernel_x,
         payload,
         out,
