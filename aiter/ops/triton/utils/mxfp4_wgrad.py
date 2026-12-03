@@ -29,19 +29,9 @@ class MXFP4WgradMetadata:
 
 
 @dataclass(frozen=True)
-class MXFP4ColwisePack:
-    """Columnwise tensors with producer provenance and optional owned snapshot."""
-
+class _MXFP4Pack:
     payload: torch.Tensor
     scales: torch.Tensor
-    metadata: MXFP4WgradMetadata
-    source: torch.Tensor
-    source_version: int | None
-    tensor_versions: tuple[int | None, int | None]
-    source_map: torch.Tensor | None = None
-    source_map_version: int | None = None
-    owns_source_snapshot: bool = False
-    source_structure: tuple | None = None
 
     def __getitem__(self, index):
         return (self.payload, self.scales)[index]
@@ -59,30 +49,28 @@ class MXFP4ColwisePack:
 
 
 @dataclass(frozen=True)
-class MXFP4RowwisePack:
-    """Rowwise tensors bound to their source and optional destination-to-source map."""
+class MXFP4ColwisePack(_MXFP4Pack):
+    """Columnwise tensors with producer provenance and optional owned snapshot."""
 
-    payload: torch.Tensor
-    scales: torch.Tensor
+    metadata: MXFP4WgradMetadata
     source: torch.Tensor
     source_version: int | None
     tensor_versions: tuple[int | None, int | None]
     source_map: torch.Tensor | None = None
     source_map_version: int | None = None
+    owns_source_snapshot: bool = False
+    source_structure: tuple | None = None
 
-    def __getitem__(self, index):
-        return (self.payload, self.scales)[index]
 
-    def __iter__(self):
-        return iter((self.payload, self.scales))
+@dataclass(frozen=True)
+class MXFP4RowwisePack(_MXFP4Pack):
+    """Rowwise tensors bound to their source and optional destination-to-source map."""
 
-    def __len__(self):
-        return 2
-
-    def record_stream(self, stream):
-        """Keep pack storage alive through work already queued on stream."""
-        self.payload.record_stream(stream)
-        self.scales.record_stream(stream)
+    source: torch.Tensor
+    source_version: int | None
+    tensor_versions: tuple[int | None, int | None]
+    source_map: torch.Tensor | None = None
+    source_map_version: int | None = None
 
 
 def tensor_version(tensor):

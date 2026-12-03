@@ -186,6 +186,54 @@ def _main_grad_accumulate(weights, main_grads):
     return flags[0]
 
 
+def _native_wgrad_pair(
+    operand_pairs,
+    counts,
+    weights,
+    needs,
+    targets,
+    metadata,
+    quantized_pairs,
+    backend,
+    stream=None,
+):
+    """Run the two native Wgrads with identical main-grad and lifetime semantics."""
+    outputs = []
+    for (lhs, rhs), weight, needed, target, quantized in zip(
+        operand_pairs, weights, needs, targets, quantized_pairs
+    ):
+        if not needed:
+            outputs.append(None)
+            continue
+        # No fallback after a write: a failed native call must fail this backward.
+        output = grouped_mxfp4_wgrad(
+            lhs,
+            rhs,
+            counts,
+            out=target,
+            accumulate=(
+                _main_grad_accumulate((weight,), (target,))
+                if target is not None
+                else False
+            ),
+            metadata=metadata,
+            quantized_operands=quantized,
+            transpose_output=True,
+            backend=backend,
+        )
+        if stream is not None:
+            for pack in quantized:
+                pack.record_stream(stream)
+        if target is not None:
+            if hasattr(weight, "grad_added_to_main_grad"):
+                weight.grad_added_to_main_grad = True
+            output = None
+        else:
+            output = output.to(weight.dtype)
+        outputs.append(output)
+    return tuple(outputs)
+
+
 def _dgrad_sr_quant(x, reserve):
     """Stochastically round a dgrad operand with counters from ``reserve``.
 
@@ -364,7 +412,6 @@ class _PreRoutedMXFP4(torch.autograd.Function):
         dy = _routed_weight(dout, scores)
         if ctx.wgrad_mode == "mxfp4":
             targets = ctx.main_grads or (None, None)
-            accumulate_main_grads = _main_grad_accumulate((w1, w2), ctx.main_grads)
             if ctx.dual_quant_mode == "concurrent":
                 dy_col, dy_ready = quantize_grouped_mxfp4_colwise_async(
                     dy, ctx.wgrad_meta
@@ -387,42 +434,17 @@ class _PreRoutedMXFP4(torch.autograd.Function):
             else:
                 dw1_quant = dw2_quant = None
                 dy_ready = None
-            # No fallback after a write: a failed native call must fail this backward.
-            dw1 = grouped_mxfp4_wgrad(
-                x,
-                dh,
+            dw1, dw2 = _native_wgrad_pair(
+                ((x, dh), (a, dy)),
                 counts,
-                out=targets[0],
-                accumulate=accumulate_main_grads,
-                metadata=ctx.wgrad_meta,
-                quantized_operands=dw1_quant,
-                transpose_output=True,
-                backend=ctx.wgrad_backend,
+                (w1, w2),
+                (True, True),
+                targets,
+                ctx.wgrad_meta,
+                (dw1_quant, dw2_quant),
+                ctx.wgrad_backend,
+                current if ctx.dual_quant_mode == "concurrent" else None,
             )
-            if ctx.dual_quant_mode == "concurrent":
-                for pack in dw1_quant:
-                    pack.record_stream(current)
-            dw2 = grouped_mxfp4_wgrad(
-                a,
-                dy,
-                counts,
-                out=targets[1],
-                accumulate=accumulate_main_grads,
-                metadata=ctx.wgrad_meta,
-                quantized_operands=dw2_quant,
-                transpose_output=True,
-                backend=ctx.wgrad_backend,
-            )
-            if ctx.dual_quant_mode == "concurrent":
-                for pack in dw2_quant:
-                    pack.record_stream(current)
-            if ctx.main_grads is not None:
-                for weight in (w1, w2):
-                    if hasattr(weight, "grad_added_to_main_grad"):
-                        weight.grad_added_to_main_grad = True
-                dw1, dw2 = None, None
-            else:
-                dw1, dw2 = dw1.to(w1.dtype), dw2.to(w2.dtype)
         else:
             if ctx.main_grads is None:
                 # Preserve the control; zeros give empty experts defined gradients.
@@ -573,37 +595,63 @@ class _PreRoutedMappedMXFP4(torch.autograd.Function):
         dy = _routed_weight(dout, scores)
         dy_col = quantize_grouped_mxfp4_colwise(dy, ctx.wgrad_meta)
         targets = ctx.main_grads or (None, None)
-        accumulate_main_grads = _main_grad_accumulate((w1, w2), ctx.main_grads)
-        dw1 = grouped_mxfp4_wgrad(
-            source,
-            dh,
+        dw1, dw2 = _native_wgrad_pair(
+            ((source, dh), (a, dy)),
             counts,
-            out=targets[0],
-            accumulate=accumulate_main_grads,
-            metadata=ctx.wgrad_meta,
-            quantized_operands=(ctx.wgrad_xp, dh_col),
-            transpose_output=True,
-            backend=ctx.wgrad_backend,
+            (w1, w2),
+            (True, True),
+            targets,
+            ctx.wgrad_meta,
+            ((ctx.wgrad_xp, dh_col), (ctx.wgrad_ap, dy_col)),
+            ctx.wgrad_backend,
         )
-        dw2 = grouped_mxfp4_wgrad(
-            a,
-            dy,
-            counts,
-            out=targets[1],
-            accumulate=accumulate_main_grads,
-            metadata=ctx.wgrad_meta,
-            quantized_operands=(ctx.wgrad_ap, dy_col),
-            transpose_output=True,
-            backend=ctx.wgrad_backend,
-        )
-        if ctx.main_grads is not None:
-            for weight in (w1, w2):
-                if hasattr(weight, "grad_added_to_main_grad"):
-                    weight.grad_added_to_main_grad = True
-            dw1, dw2 = None, None
-        else:
-            dw1, dw2 = dw1.to(w1.dtype), dw2.to(w2.dtype)
         return dx, ds, dw1, dw2, None, None, None, None, None
+
+
+def _validate_expert_inputs(x, scores, w1, w2, rows=None):
+    rows = x.shape[0] if rows is None else rows
+    if (
+        x.ndim != 2
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+    ):
+        raise ValueError("expert input must be contiguous CUDA BF16 [R,H]")
+    if (
+        scores.shape != (rows,)
+        or scores.dtype != torch.float32
+        or scores.device != x.device
+    ):
+        raise ValueError("scores must be expert-major FP32 [R] on input device")
+    if w1.ndim != 3 or w2.ndim != 3:
+        raise ValueError("weights must be rank3")
+    e, h, j = w1.shape
+    if min(e, h, j) <= 0 or j % 2 or w2.shape != (e, j // 2, h) or x.shape[1] != h:
+        raise ValueError("expected w1[E,H,2I], w2[E,I,H], input[R,H]")
+    if any(
+        w.dtype != x.dtype or w.device != x.device or not w.is_contiguous()
+        for w in (w1, w2)
+    ):
+        raise ValueError("weights must be contiguous BF16 on input device")
+    return e, h, j
+
+
+def _normalize_expert_counts(counts, experts, rows, device, copy_device=False):
+    device_counts = None
+    if isinstance(counts, torch.Tensor):
+        if counts.ndim != 1 or counts.dtype not in (torch.int32, torch.int64):
+            raise ValueError("counts must be an integer vector")
+        if copy_device and counts.device.type == "cpu" and counts.is_pinned():
+            device_counts = counts.detach().to(device=device, non_blocking=True)
+        elif counts.device == device:
+            device_counts = counts.detach()
+        counts = tuple(counts.detach().cpu().tolist())
+    if not isinstance(counts, (list, tuple)) or len(counts) != experts:
+        raise ValueError("counts must have E entries")
+    counts = tuple(counts)
+    if any(type(c) is not int or c < 0 for c in counts) or sum(counts) != rows:
+        raise ValueError("counts must be nonnegative and sum to routed rows")
+    return counts, device_counts
 
 
 def _pre_routed_mxfp4(
@@ -643,47 +691,14 @@ def _pre_routed_mxfp4(
         wgrad_mode == "mxfp4" and recipe != "a4w4"
     ):
         raise ValueError("native MXFP4 Wgrad is supported only for the a4w4 recipe")
-    if (
-        x.ndim != 2
-        or not x.is_cuda
-        or x.dtype != torch.bfloat16
-        or not x.is_contiguous()
-    ):
-        raise ValueError("x must be contiguous CUDA BF16 [R,H]")
-    if (
-        scores.shape != (x.shape[0],)
-        or scores.dtype != torch.float32
-        or scores.device != x.device
-    ):
-        raise ValueError("scores must be FP32 [R] on x.device")
-    if w1.ndim != 3 or w2.ndim != 3:
-        raise ValueError("weights must be rank3")
-    e, h, j = w1.shape
-    if min(e, h, j) <= 0 or j % 2 or w2.shape != (e, j // 2, h) or x.shape[1] != h:
-        raise ValueError("expected w1[E,H,2I], w2[E,I,H], x[R,H]")
-    if any(
-        w.dtype != x.dtype or w.device != x.device or not w.is_contiguous()
-        for w in (w1, w2)
-    ):
-        raise ValueError("weights must be contiguous BF16 on x.device")
-    device_counts = None
-    if isinstance(counts, torch.Tensor):
-        if counts.ndim != 1 or counts.dtype not in (torch.int32, torch.int64):
-            raise ValueError("counts must be an integer vector")
-        if (
-            counts.device.type == "cpu"
-            and counts.is_pinned()
-            and not _host_metadata_enabled()
-        ):
-            device_counts = counts.detach().to(device=x.device, non_blocking=True)
-        elif counts.device == x.device:
-            device_counts = counts.detach()
-        counts = tuple(counts.detach().cpu().tolist())
-    if not isinstance(counts, (list, tuple)) or len(counts) != e:
-        raise ValueError("counts must have E entries")
-    counts = tuple(counts)
-    if any(type(c) is not int or c < 0 for c in counts) or sum(counts) != x.shape[0]:
-        raise ValueError("counts must be nonnegative and sum to R")
+    e, h, j = _validate_expert_inputs(x, scores, w1, w2)
+    counts, device_counts = _normalize_expert_counts(
+        counts,
+        e,
+        x.shape[0],
+        x.device,
+        copy_device=not _host_metadata_enabled(),
+    )
     if wgrad_mode == "mxfp4":
         cfg1, _ = check_mxfp4_wgrad_support(
             x.device, j, h, backend=wgrad_backend, transpose_output=True
@@ -801,13 +816,6 @@ def moe_pre_routed_quantized_mapped(
     if wgrad_backend not in MXFP4_WGRAD_BACKENDS:
         raise ValueError("wgrad_backend must be triton or gluon")
     if (
-        source_tokens.ndim != 2
-        or not source_tokens.is_cuda
-        or source_tokens.dtype != torch.bfloat16
-        or not source_tokens.is_contiguous()
-    ):
-        raise ValueError("source_tokens must be contiguous CUDA BF16 [S,H]")
-    if (
         not isinstance(gather_map, torch.Tensor)
         or gather_map.ndim != 1
         or gather_map.dtype != torch.int32
@@ -816,38 +824,8 @@ def moe_pre_routed_quantized_mapped(
     ):
         raise ValueError("gather_map must be contiguous CUDA int32 [R]")
     rows = gather_map.numel()
-    if (
-        scores.shape != (rows,)
-        or scores.dtype != torch.float32
-        or scores.device != source_tokens.device
-    ):
-        raise ValueError("scores must be expert-major FP32 [R] on source device")
-    if w1.ndim != 3 or w2.ndim != 3:
-        raise ValueError("weights must be rank3")
-    e, h, j = w1.shape
-    if (
-        min(e, h, j) <= 0
-        or j % 2
-        or w2.shape != (e, j // 2, h)
-        or source_tokens.shape[1] != h
-    ):
-        raise ValueError("expected w1[E,H,2I], w2[E,I,H], source_tokens[S,H]")
-    if any(
-        w.dtype != source_tokens.dtype
-        or w.device != source_tokens.device
-        or not w.is_contiguous()
-        for w in (w1, w2)
-    ):
-        raise ValueError("weights must be contiguous BF16 on source device")
-    if isinstance(counts, torch.Tensor):
-        if counts.ndim != 1 or counts.dtype not in (torch.int32, torch.int64):
-            raise ValueError("counts must be an integer vector")
-        counts = tuple(counts.detach().cpu().tolist())
-    if not isinstance(counts, (list, tuple)) or len(counts) != e:
-        raise ValueError("counts must have E entries")
-    counts = tuple(counts)
-    if any(type(c) is not int or c < 0 for c in counts) or sum(counts) != rows:
-        raise ValueError("counts must be nonnegative and sum to gather_map rows")
+    e, h, j = _validate_expert_inputs(source_tokens, scores, w1, w2, rows)
+    counts, _ = _normalize_expert_counts(counts, e, rows, source_tokens.device)
     cfg1, _ = check_mxfp4_wgrad_support(
         source_tokens.device, j, h, backend=wgrad_backend, transpose_output=True
     )

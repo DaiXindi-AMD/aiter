@@ -95,6 +95,8 @@ def _validate_dual_inputs(x, metadata, source_map=None):
         or x.shape[1] % 32
     ):
         raise ValueError("x must be contiguous CUDA BF16 [R,F] with F divisible by 32")
+    if get_arch() != "gfx950":
+        raise RuntimeError("grouped dual-layout MXFP4 quant supports gfx950 only")
     if source_map is not None and (
         not isinstance(source_map, torch.Tensor)
         or source_map.ndim != 1
@@ -180,6 +182,65 @@ def _wrap_dual_outputs(x, metadata, outputs, source_map=None):
     return row_pack, col_pack
 
 
+def _quantize_dual_flat(source, metadata, source_map=None):
+    cfg = _load_dual_config("GROUPED-MXFP4-DUAL-V2", source.device)
+    bt, bf = _validate_dual_tile(cfg, metadata)
+    supported_padding = (
+        cfg["PAD_MULTIPLE"] if source_map is None else cfg["SUPPORTED_PAD_MULTIPLES"]
+    )
+    if (
+        metadata.pad_multiple != supported_padding
+        if source_map is None
+        else metadata.pad_multiple not in supported_padding
+    ):
+        raise ValueError("grouped MXFP4 dual quant has unsupported padding")
+    if source.shape[1] not in cfg["SUPPORTED_FEATURES"]:
+        raise ValueError("grouped MXFP4 dual quant does not support this feature size")
+
+    outputs = _allocate_dual_outputs(source, metadata)
+    row_payload, row_scales, col_payload, col_scales = outputs
+    f, p = source.shape[1], metadata.padded_rows
+    grid_f = triton.cdiv(f, bf)
+    grid_size = metadata.compact_blocks.shape[0] * grid_f
+    if p:
+        _grouped_mxfp4_dual_kernel[(grid_size,)](
+            source,
+            metadata.real_offsets if source_map is None else source_map,
+            row_payload,
+            row_scales,
+            col_payload,
+            col_scales,
+            metadata.real_offsets,
+            metadata.padded_offsets,
+            metadata.compact_blocks,
+            row_payload.stride(0),
+            row_scales.stride(0),
+            col_payload.stride(0),
+            col_scales.stride(0),
+            source.shape[0],
+            F=f,
+            PAD_MULTIPLE=metadata.pad_multiple,
+            BLOCK_SIZE_T=bt,
+            BLOCK_SIZE_F=bf,
+            num_warps=cfg["num_warps"],
+            num_stages=cfg["num_stages"],
+            CONFIG_NUM_WARPS=cfg["num_warps"],
+            CONFIG_NUM_STAGES=cfg["num_stages"],
+            GRID_F=grid_f,
+            GRID_SIZE=grid_size,
+            FLAT_GRID=True,
+            NUM_XCDS=cfg["NUM_XCDS"],
+            XCD_CHUNK=cfg["XCD_CHUNK"],
+            USE_ASM=cfg["USE_ASM"],
+            GATHER=source_map is not None,
+        )
+    if source_map is not None:
+        stream = torch.cuda.current_stream(source.device)
+        source.record_stream(stream)
+        source_map.record_stream(stream)
+    return _wrap_dual_outputs(source, metadata, outputs, source_map)
+
+
 def quantize_grouped_mxfp4_dual(x, metadata):
     """Return rowwise GEMM operands and a metadata-bound columnwise Wgrad pack.
 
@@ -235,53 +296,7 @@ def quantize_grouped_mxfp4_dual_v2(x, metadata):
     matches :func:`quantize_grouped_mxfp4_dual` byte for byte.
     """
     _validate_dual_inputs(x, metadata)
-    if get_arch() != "gfx950":
-        raise ValueError("grouped MXFP4 dual v2 supports gfx950 only")
-    cfg = _load_dual_config("GROUPED-MXFP4-DUAL-V2", x.device)
-    bt, bf = _validate_dual_tile(cfg, metadata)
-    if metadata.pad_multiple != cfg["PAD_MULTIPLE"]:
-        raise ValueError("grouped MXFP4 dual v2 requires configured expert padding")
-    if x.shape[1] not in cfg["SUPPORTED_FEATURES"]:
-        raise ValueError("grouped MXFP4 dual v2 does not support this feature size")
-
-    outputs = _allocate_dual_outputs(x, metadata)
-    row_payload, row_scales, col_payload, col_scales = outputs
-    f, p = x.shape[1], metadata.padded_rows
-    grid_f = triton.cdiv(f, bf)
-    grid_size = metadata.compact_blocks.shape[0] * grid_f
-    if p:
-        _grouped_mxfp4_dual_kernel[(grid_size,)](
-            x,
-            metadata.real_offsets,
-            row_payload,
-            row_scales,
-            col_payload,
-            col_scales,
-            metadata.real_offsets,
-            metadata.padded_offsets,
-            metadata.compact_blocks,
-            row_payload.stride(0),
-            row_scales.stride(0),
-            col_payload.stride(0),
-            col_scales.stride(0),
-            x.shape[0],
-            F=f,
-            PAD_MULTIPLE=metadata.pad_multiple,
-            BLOCK_SIZE_T=bt,
-            BLOCK_SIZE_F=bf,
-            num_warps=cfg["num_warps"],
-            num_stages=cfg["num_stages"],
-            CONFIG_NUM_WARPS=cfg["num_warps"],
-            CONFIG_NUM_STAGES=cfg["num_stages"],
-            GRID_F=grid_f,
-            GRID_SIZE=grid_size,
-            FLAT_GRID=True,
-            NUM_XCDS=cfg["NUM_XCDS"],
-            XCD_CHUNK=cfg["XCD_CHUNK"],
-            USE_ASM=cfg["USE_ASM"],
-            GATHER=False,
-        )
-    return _wrap_dual_outputs(x, metadata, outputs)
+    return _quantize_dual_flat(x, metadata)
 
 
 def quantize_grouped_mxfp4_dual_mapped(source, source_map, metadata):
@@ -300,55 +315,4 @@ def quantize_grouped_mxfp4_dual_mapped(source, source_map, metadata):
     if enabled != "1":
         raise RuntimeError("mapped grouped MXFP4 quantization is disabled")
     _validate_dual_inputs(source, metadata, source_map)
-    if get_arch() != "gfx950":
-        raise ValueError("mapped grouped MXFP4 dual quant supports gfx950 only")
-    cfg = _load_dual_config("GROUPED-MXFP4-DUAL-V2", source.device)
-    bt, bf = _validate_dual_tile(cfg, metadata)
-    if metadata.pad_multiple not in cfg["SUPPORTED_PAD_MULTIPLES"]:
-        raise ValueError("mapped grouped MXFP4 dual quant has unsupported padding")
-    if source.shape[1] not in cfg["SUPPORTED_FEATURES"]:
-        raise ValueError(
-            "mapped grouped MXFP4 dual quant does not support this feature size"
-        )
-
-    outputs = _allocate_dual_outputs(source, metadata)
-    row_payload, row_scales, col_payload, col_scales = outputs
-    f, p = source.shape[1], metadata.padded_rows
-    grid_f = triton.cdiv(f, bf)
-    grid_size = metadata.compact_blocks.shape[0] * grid_f
-    if p:
-        _grouped_mxfp4_dual_kernel[(grid_size,)](
-            source,
-            source_map,
-            row_payload,
-            row_scales,
-            col_payload,
-            col_scales,
-            metadata.real_offsets,
-            metadata.padded_offsets,
-            metadata.compact_blocks,
-            row_payload.stride(0),
-            row_scales.stride(0),
-            col_payload.stride(0),
-            col_scales.stride(0),
-            source.shape[0],
-            F=f,
-            PAD_MULTIPLE=metadata.pad_multiple,
-            BLOCK_SIZE_T=bt,
-            BLOCK_SIZE_F=bf,
-            num_warps=cfg["num_warps"],
-            num_stages=cfg["num_stages"],
-            CONFIG_NUM_WARPS=cfg["num_warps"],
-            CONFIG_NUM_STAGES=cfg["num_stages"],
-            GRID_F=grid_f,
-            GRID_SIZE=grid_size,
-            FLAT_GRID=True,
-            NUM_XCDS=cfg["NUM_XCDS"],
-            XCD_CHUNK=cfg["XCD_CHUNK"],
-            USE_ASM=cfg["USE_ASM"],
-            GATHER=True,
-        )
-    stream = torch.cuda.current_stream(source.device)
-    source.record_stream(stream)
-    source_map.record_stream(stream)
-    return _wrap_dual_outputs(source, metadata, outputs, source_map)
+    return _quantize_dual_flat(source, metadata, source_map)
