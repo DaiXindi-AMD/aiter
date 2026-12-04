@@ -24,9 +24,13 @@ def quantize_mxfp4_weight_dual(weight):
 
     Returns ``((row_payload, row_scales), (col_payload, col_scales))`` with shapes
     [E, M, N/2], [E, M, N/32], [E, N, M/2] and [E, N, M/32], all contiguous
-    uint8. They are byte-identical to ``dynamic_mxfp4_quant`` of ``weight`` and of
-    ``weight.transpose(1, 2)`` reshaped per row. gfx950 only; M and N must be
-    multiples of the configured tile.
+    uint8. For finite inputs they are byte-identical to ``dynamic_mxfp4_quant``
+    of ``weight`` and of ``weight.transpose(1, 2)`` reshaped per row. The tuned
+    gfx950 config packs with the native downcast instruction, which saturates
+    non-finite values (+-inf to +-6.0, NaN to +6.0) where the software path
+    ``dynamic_mxfp4_quant`` uses emits other payload nibbles; the E8M0 scales
+    agree either way. gfx950 only; M and N must be multiples of the configured
+    tile.
     """
     if (
         weight.ndim != 3

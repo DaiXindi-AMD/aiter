@@ -59,24 +59,44 @@ def test_dual_pack_edge_values_match_single_orientation_quant():
     weight[1, :, :64] = -0.0
     weight[1, :32, 64:] *= 1e30
     weight[1, 32:64, 64:] *= 1e-30
-    weight[2, 0, 0] = float("inf")
-    weight[2, 1, 5] = float("-inf")
-    weight[2, 40, 200] = float("nan")
-    # +inf next to NaN, next to -inf, and on an odd (high-nibble) column.
-    weight[2, 70, 33] = float("inf")
-    weight[2, 70, 34] = float("nan")
-    weight[2, 90, 96] = float("inf")
-    weight[2, 90, 97] = float("-inf")
-    weight[2, 100, 129] = float("inf")
     weight = weight.to(torch.bfloat16)
     row, col = quantize_mxfp4_weight_dual(weight)
-    _assert_packs_equal(
-        (row, col),
-        (
-            _single_orientation(weight),
-            _single_orientation(weight.transpose(1, 2).contiguous()),
-        ),
-    )
+    _assert_packs_equal((row, col), _reference(weight))
+
+
+def test_dual_pack_saturates_non_finite_values():
+    """The tuned gfx950 pack uses the native downcast, which saturates.
+
+    ``dynamic_mxfp4_quant`` packs in software and emits other nibbles for
+    non-finite inputs, so only the E8M0 scales are comparable here.
+    """
+    pos_max, neg_max = 0x7, 0xF  # E2M1 +-6.0
+    torch.manual_seed(7)
+    weight = torch.randn((1, 128, 256), dtype=torch.float32, device="cuda")
+    expected = {}
+    for row_idx, col_idx, value, nibble in (
+        (0, 0, float("inf"), pos_max),
+        (1, 5, float("-inf"), neg_max),
+        (40, 200, float("nan"), pos_max),
+        # +inf next to NaN, next to -inf, and on an odd (high-nibble) column.
+        (70, 33, float("inf"), pos_max),
+        (70, 34, float("nan"), pos_max),
+        (90, 96, float("inf"), pos_max),
+        (90, 97, float("-inf"), neg_max),
+        (100, 129, float("inf"), pos_max),
+    ):
+        weight[0, row_idx, col_idx] = value
+        expected[(row_idx, col_idx)] = nibble
+    weight = weight.to(torch.bfloat16)
+
+    (payload, scales), _ = quantize_mxfp4_weight_dual(weight)
+    _, reference_scales = _single_orientation(weight)
+    assert torch.equal(scales, reference_scales)
+
+    for (row_idx, col_idx), nibble in expected.items():
+        byte = int(payload[0, row_idx, col_idx // 2])
+        got = (byte >> 4) if col_idx % 2 else (byte & 0xF)
+        assert got == nibble, (row_idx, col_idx, hex(got), hex(nibble))
 
 
 def test_dual_pack_leaves_input_unchanged():
