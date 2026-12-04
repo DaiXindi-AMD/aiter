@@ -122,7 +122,10 @@ def test_grouped_mxfp4_concurrent_records_delayed_consumer_stream():
 
 @pytest.mark.parametrize("features", [768, 1536, 2048])
 @pytest.mark.parametrize("zeros", [False, True])
-def test_grouped_mxfp4_dual_v2_byte_exact(features, zeros, monkeypatch):
+@pytest.mark.parametrize(("backend", "pad_multiple"), [("triton", 128), ("gluon", 256)])
+def test_grouped_mxfp4_dual_v2_byte_exact(
+    features, zeros, backend, pad_multiple, monkeypatch
+):
     if get_arch() != "gfx950":
         pytest.skip("gfx950 required")
     counts = (0, 31, 33, 129, 513)
@@ -131,7 +134,7 @@ def test_grouped_mxfp4_dual_v2_byte_exact(features, zeros, monkeypatch):
     if zeros:
         x.zero_()
     metadata = prepare_mxfp4_wgrad_metadata(
-        counts, x.device, pad_multiple=256, backend="gluon"
+        counts, x.device, pad_multiple=pad_multiple, backend=backend
     )
 
     expected = quantize_grouped_mxfp4_dual(x, metadata)
@@ -157,6 +160,17 @@ def test_grouped_mxfp4_dual_v2_rejects_unconfigured_shape():
         (32,), x.device, pad_multiple=256, backend="gluon"
     )
     with pytest.raises(ValueError, match="feature size"):
+        quantize_grouped_mxfp4_dual_v2(x, metadata)
+
+
+def test_grouped_mxfp4_dual_v2_rejects_unsupported_padding():
+    if get_arch() != "gfx950":
+        pytest.skip("gfx950 required")
+    x = torch.randn((1, 768), dtype=torch.bfloat16, device="cuda")
+    metadata = prepare_mxfp4_wgrad_metadata(
+        (1,), x.device, pad_multiple=384, backend="triton"
+    )
+    with pytest.raises(ValueError, match="padding"):
         quantize_grouped_mxfp4_dual_v2(x, metadata)
 
 
@@ -196,11 +210,7 @@ def test_grouped_mxfp4_dual_mapped_matches_explicit_sort(
     )
     explicit = source.index_select(0, source_map.long())
 
-    expected = (
-        quantize_grouped_mxfp4_dual_v2(explicit, metadata)
-        if pad_multiple == 256
-        else quantize_grouped_mxfp4_dual(explicit, metadata)
-    )
+    expected = quantize_grouped_mxfp4_dual_v2(explicit, metadata)
     actual = quantize_grouped_mxfp4_dual_mapped(source, source_map, metadata)
 
     for result, reference in zip(

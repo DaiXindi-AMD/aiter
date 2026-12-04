@@ -236,8 +236,8 @@ def quantize_grouped_mxfp4_dual(x, metadata):
 def quantize_grouped_mxfp4_dual_v2(x, metadata):
     """Run the gfx950 compact-route and XCD-aware grouped dual prototype.
 
-    The input is finite contiguous BF16 ``[R,F]``. The current training contract
-    uses 256-row expert padding and the configured feature sizes. The return value
+    The input is finite contiguous BF16 ``[R,F]``. Supported feature counts are
+    768, 1536, and 2048; expert padding can be 128 or 256 rows. The return value
     matches :func:`quantize_grouped_mxfp4_dual` byte for byte.
     """
     _validate_dual_inputs(x, metadata)
@@ -245,8 +245,8 @@ def quantize_grouped_mxfp4_dual_v2(x, metadata):
         raise ValueError("grouped MXFP4 dual v2 supports gfx950 only")
     cfg = _load_dual_config("GROUPED-MXFP4-DUAL-V2", x.device)
     bt, bf = _validate_dual_tile(cfg, metadata)
-    if metadata.pad_multiple != cfg["PAD_MULTIPLE"]:
-        raise ValueError("grouped MXFP4 dual v2 requires configured expert padding")
+    if metadata.pad_multiple not in cfg["SUPPORTED_PAD_MULTIPLES"]:
+        raise ValueError("grouped MXFP4 dual v2 has unsupported expert padding")
     if x.shape[1] not in cfg["SUPPORTED_FEATURES"]:
         raise ValueError("grouped MXFP4 dual v2 does not support this feature size")
 

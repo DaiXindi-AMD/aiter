@@ -1,7 +1,6 @@
 {
   "BLOCK_SIZE_T": 128,
   "BLOCK_SIZE_F": 64,
-  "PAD_MULTIPLE": 256,
   "SUPPORTED_PAD_MULTIPLES": [
     128,
     256
